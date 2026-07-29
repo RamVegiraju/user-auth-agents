@@ -1,0 +1,18 @@
+command: ["streamlit", "run", "app.py"]
+
+env:
+  # Flip to "false" to use the real Databricks backend (backend_real.py).
+  - name: USE_MOCK_BACKEND
+    value: "false"
+
+  # Lakebase (PostgreSQL) instance used for memory — bind as a `database`
+  # resource so the SP gets access automatically.
+  - name: LAKEBASE_INSTANCE_NAME
+    valueFrom: lakebase
+  - name: LAKEBASE_DATABASE_NAME
+    value: "databricks_postgres"
+
+  # UC path prefix under which the governed MCP services are registered:
+  # <prefix>.<server_key>  e.g. main.mcp_demo.deepwiki
+  - name: APP_MCP_SERVICE_PREFIX
+    value: "main.mcp_demo"

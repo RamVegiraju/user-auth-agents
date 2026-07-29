@@ -1,0 +1,6 @@
+databricks-sdk>=0.81.0
+databricks-mcp>=0.2.0
+psycopg[binary]>=3.0
+pydantic>=2.0.0
+# streamlit is pre-installed on Databricks Apps; pinned here for local runs.
+streamlit>=1.38.0
