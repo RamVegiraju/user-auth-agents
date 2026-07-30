@@ -63,7 +63,27 @@ def run_agent_turn(user_token: str | None, thread_id: str, prompt: str) -> str:
     agent, _ = build_agent(user_token=user_token, checkpointer=checkpointer)
     cfg = {"configurable": {"thread_id": thread_id}}
     out = agent.invoke({"messages": [HumanMessage(prompt)]}, cfg)
-    return out["messages"][-1].content
+    return _message_text(out["messages"][-1].content)
+
+
+def _message_text(content) -> str:
+    """Flatten a LangChain message's content to display text.
+
+    Claude Opus 5 (extended thinking) returns a list of typed blocks; we keep
+    only the visible text and drop reasoning/tool-use blocks.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") == "text" and block.get("text"):
+                    parts.append(block["text"])
+            elif isinstance(block, str):
+                parts.append(block)
+        return "\n".join(parts).strip() or "(no answer)"
+    return str(content)
 
 
 def run_mock_turn(prompt: str) -> str:

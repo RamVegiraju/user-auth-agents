@@ -13,9 +13,11 @@ env:
   - name: LLM_ENDPOINT
     value: "databricks-claude-opus-5"
 
-  # Lakebase (PostgreSQL) instance for agent memory — bound as a `database`
-  # resource so the app service principal is auto-granted access.
+  # Lakebase (PostgreSQL) instance for agent memory. The `database` app resource
+  # (bound separately) grants the app service principal access. CheckpointSaver
+  # needs the INSTANCE NAME, not the DNS host that `valueFrom: database` returns,
+  # so pass the instance name statically here.
   - name: LAKEBASE_INSTANCE_NAME
-    valueFrom: "database"
+    value: "user-auth-agents-db"
   - name: LAKEBASE_MEMORY_SCHEMA
     value: "app_memory"
