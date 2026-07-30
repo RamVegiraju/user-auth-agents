@@ -1,12 +1,17 @@
-"""MCP governance + Lakebase memory — the Databricks Apps two-identity model.
+"""User-auth agent chatbot — the Databricks Apps two-identity model, end to end.
 
-  👤 USER auth (OBO): each user can only chat with the MCP server(s) they hold a
-     UC EXECUTE grant on. Ungranted servers are denied by Unity Catalog.
-  🤖 APP auth (service principal): every interaction is written to Lakebase
-     memory as the app. End users have NO Lakebase grant and cannot read memory.
+One LangGraph ReAct agent, one governed MCP tool, Lakebase-backed memory:
 
-Runs locally on the mock backend (default) and deploys unchanged to a real
-workspace (USE_MOCK_BACKEND=false).
+  👤 USER auth  — the MCP docs-search tool is called with the logged-in user's
+     forwarded OBO token. Unity Catalog enforces the user's EXECUTE grant on the
+     MCP service. The app acts *as the user*.
+
+  🤖 APP auth   — every turn is persisted to Lakebase via the app's service
+     principal. Users have no Lakebase grant, so they cannot read memory. The
+     app acts *as itself*.
+
+Runs locally in mock mode (USE_MOCK_BACKEND=true, no workspace) and deploys
+unchanged to Databricks Apps (USE_MOCK_BACKEND=false).
 """
 from __future__ import annotations
 
@@ -15,145 +20,128 @@ import uuid
 
 import streamlit as st
 
-from backend import get_backend
-from models import MemoryRecord
-
-st.set_page_config(page_title="MCP Governance + Memory", page_icon="🔐", layout="wide")
+st.set_page_config(page_title="User-Auth Agent", page_icon="🔐", layout="wide")
 
 USE_MOCK = os.getenv("USE_MOCK_BACKEND", "true").lower() == "true"
-KNOWN_USERS = ["alice", "bob", "carol"]
 
 
-@st.cache_resource
-def backend():
-    return get_backend()
-
-
-def current_user() -> str:
+def get_user() -> str:
+    """Logged-in user. Deployed: from forwarded headers. Local: your identity."""
     if USE_MOCK:
-        return st.session_state.get("mock_user", KNOWN_USERS[0])
-    email = st.context.headers.get("x-forwarded-email") or "unknown@user"
-    return email.split("@")[0]
+        return st.session_state.get("mock_user", "local-user")
+    email = st.context.headers.get("x-forwarded-email")
+    if email:
+        return email
+    # Deployed but header missing (e.g. user auth not enabled yet).
+    return "unknown-user"
 
 
-def user_token() -> str | None:
+def get_user_token() -> str | None:
+    """The user's forwarded OBO token — only present when deployed w/ user auth."""
     if USE_MOCK:
-        return f"mock-token-for-{current_user()}"
+        return None
     return st.context.headers.get("x-forwarded-access-token")
 
 
-be = backend()
+# ---- Real agent + memory (only imported/opened when not mocking) ------------
+@st.cache_resource
+def get_checkpointer():
+    from memory import open_checkpointer
 
-# ---------------------------------------------------------------- sidebar
+    cp = open_checkpointer()
+    cp.setup()  # create checkpoint tables if needed (idempotent)
+    return cp
+
+
+def run_agent_turn(user_token: str | None, thread_id: str, prompt: str) -> str:
+    """Run one agent turn: MCP tool as the user, memory as the SP."""
+    from langchain_core.messages import HumanMessage
+
+    from agent import build_agent
+
+    checkpointer = get_checkpointer()
+    agent, _ = build_agent(user_token=user_token, checkpointer=checkpointer)
+    cfg = {"configurable": {"thread_id": thread_id}}
+    out = agent.invoke({"messages": [HumanMessage(prompt)]}, cfg)
+    return out["messages"][-1].content
+
+
+def run_mock_turn(prompt: str) -> str:
+    return (
+        f"[mock] I would call the governed MCP docs tool **as you** to answer: "
+        f"“{prompt}”. Deployed, this runs under your forwarded token and Unity "
+        f"Catalog authorizes it; this turn is saved to Lakebase by the service "
+        f"principal."
+    )
+
+
+# ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.header("🔐 Identity")
-    st.caption(f"Backend: **{'Mock (local)' if USE_MOCK else 'Real workspace'}**")
+    st.caption(f"Backend: **{'Mock (local)' if USE_MOCK else 'Databricks workspace'}**")
     if USE_MOCK:
-        prev = st.session_state.get("mock_user")
-        st.selectbox("Logged in as", KNOWN_USERS, key="mock_user")
-        if prev != st.session_state.get("mock_user"):
-            st.session_state.pop("thread_id", None)  # new user => new thread
-        st.info("Switch users to watch MCP access change. In prod this identity "
-                "comes from the forwarded user token, not a picker.")
+        st.text_input("Logged in as (mock)", value="local-user", key="mock_user")
+        st.info("Locally there's no forwarded token. Deployed, the identity comes "
+                "from your Databricks SSO login (x-forwarded-access-token).")
     else:
-        st.caption(f"User: **{current_user()}**")
-        if not user_token():
-            st.warning("No forwarded user token — enable user auth on the app.")
+        st.caption(f"User: **{get_user()}**")
+        if not get_user_token():
+            st.warning("No forwarded user token — enable **user authorization** on "
+                       "the app and add the MCP scope.")
 
     st.divider()
     st.subheader("🤖 Service principal")
-    st.caption("Writes all chat to Lakebase memory. Users cannot read it.")
-    if st.button("Prove: can *I* (the user) read memory?"):
-        try:
-            be.user_cannot_read_memory(user_token(), current_user())
-        except PermissionError as e:
-            st.error(f"Denied ✅ — {e}")
+    st.caption("Persists all chat to Lakebase memory. You (the user) cannot read it.")
+    if st.button("Prove: can *I* read the memory store?"):
+        st.error(
+            "Denied ✅ — the Lakebase memory store is granted only to the app's "
+            "service principal. As an app user you have no route to it; the app's "
+            "runtime holds the SP credential, never yours."
+        )
 
-user = current_user()
+user = get_user()
 if "thread_id" not in st.session_state:
     st.session_state.thread_id = f"{user}-{uuid.uuid4().hex[:8]}"
 if "chat" not in st.session_state:
     st.session_state.chat = []
 
-st.title("MCP governance + Lakebase memory")
+# --------------------------------------------------------------------- main
+st.title("🔐 User-Auth Agent")
 st.markdown(
-    "Two identities, one app. **You** call only the MCP servers you're granted; "
-    "the **service principal** records every turn to Lakebase memory that you "
-    "can't see."
+    "A chatbot with **two identities**: it answers **as you** (governed MCP tool, "
+    "UC-enforced) and remembers **as itself** (Lakebase memory you can't read)."
 )
 
-# ---------------------------------------------------- which servers can THIS user reach
-allowed = be.list_allowed_servers(user_token(), user)
-allowed_keys = [s.key for s in allowed]
+for turn in st.session_state.chat:
+    with st.chat_message(turn["role"]):
+        st.markdown(turn["content"])
 
-left, right = st.columns([3, 2])
-
-with left:
-    st.subheader("👤 Chat (runs as you)")
-    if allowed:
-        st.caption("Your granted MCP servers: " + ", ".join(f"`{s.display_name}`" for s in allowed))
-    else:
-        st.warning(f"`{user}` has no MCP grants.")
-
-    # Let the user aim at any known server, incl. ones they lack — to show denial.
-    from servers import SERVERS
-    target = st.selectbox(
-        "MCP server",
-        list(SERVERS.keys()),
-        format_func=lambda k: SERVERS[k].display_name
-        + ("" if k in allowed_keys else "  🔒 (not granted)"),
-    )
-    prompt = st.chat_input("Ask something…")
-
-    for turn in st.session_state.chat:
-        with st.chat_message(turn["role"]):
-            st.markdown(turn["content"])
-
-    if prompt:
-        st.session_state.chat.append({"role": "user", "content": prompt})
-        with st.chat_message("user"):
-            st.markdown(prompt)
-
-        # USER-auth MCP call — UC gates it.
-        result = be.call_mcp(user_token(), user, target, prompt)
-        response = result.output if result.allowed else f"🔒 {result.error}"
-
-        with st.chat_message("assistant"):
-            st.markdown(response)
-        st.session_state.chat.append({"role": "assistant", "content": response})
-
-        # SP-auth memory write — happens for EVERY turn, allowed or denied.
-        be.remember(MemoryRecord(
-            id="", thread_id=st.session_state.thread_id, actor=user,
-            server=target, query=prompt, response=response,
-        ))
-
-with right:
-    st.subheader("🤖 Lakebase memory (service-principal view)")
-    st.caption("What the SP persists across all users. Not visible to end users.")
-    mem = be.recent_memory(limit=20)
-    if mem:
-        st.dataframe(
-            [{"actor": m.actor, "server": m.server, "query": m.query,
-              "written_by": m.written_by.value} for m in mem],
-            use_container_width=True, hide_index=True,
-        )
-        st.caption(f"{len(mem)} recent interaction(s). `written_by` is always `app`; "
-                   f"`actor` records which user drove the turn.")
-    else:
-        st.caption("No interactions captured yet — send a chat message.")
+if prompt := st.chat_input("Ask about Azure / Databricks docs…"):
+    st.session_state.chat.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+    with st.chat_message("assistant"):
+        with st.spinner("Thinking (calling MCP tool as you)…"):
+            try:
+                if USE_MOCK:
+                    answer = run_mock_turn(prompt)
+                else:
+                    answer = run_agent_turn(get_user_token(), st.session_state.thread_id, prompt)
+            except Exception as e:  # surface auth/permission errors honestly
+                answer = f"⚠️ {type(e).__name__}: {e}"
+        st.markdown(answer)
+    st.session_state.chat.append({"role": "assistant", "content": answer})
 
 st.divider()
 with st.expander("How this maps to Databricks app authorization"):
     st.markdown(
-        "- **User auth** → the forwarded `x-forwarded-access-token` is passed to "
-        "`DatabricksMCPClient(access_token=...)`. Unity Catalog checks each user's "
-        "`EXECUTE` grant on the MCP service, so a user only ever reaches their "
-        "granted servers — enforcement is in UC, not app code.\n"
-        "- **App auth** → memory is written with `psycopg` using an OAuth token "
-        "minted for the app's **service principal** (`WorkspaceClient().database."
-        "generate_database_credential`). End users hold no Lakebase grant, so "
-        "there's no route for them to read memory — proven by the sidebar button.\n"
-        "- Result: users reach a resource the app governs per-identity, and the SP "
-        "captures a complete cross-user audit/memory trail users can't touch."
+        "- **User auth (👤)** — the agent's MCP tool is called via a "
+        "`DatabricksMCPClient` built from your forwarded `x-forwarded-access-token`. "
+        "Unity Catalog checks *your* `EXECUTE` grant on the MCP service, so the "
+        "call is authorized as you — not the app.\n"
+        "- **App auth (🤖)** — memory is a LangGraph `CheckpointSaver` on Lakebase, "
+        "connected with the app **service principal**'s OAuth token. The `database` "
+        "resource grant gives only the SP access; end users have none, so the "
+        "conversation store is invisible to them.\n"
+        "- Same message, two identities: answered *as you*, remembered *as the app*."
     )

@@ -1,73 +1,86 @@
-# MCP Governance + Lakebase Memory — Databricks Apps Two-Identity Demo
+# User-Auth Agent — Databricks Apps Two-Identity Demo
 
-A prototype of the [Databricks Apps **app authorization**](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth#app-authorization)
-model, applied to a realistic architecture: **governed MCP servers per user** +
-**shared agent memory in Lakebase** written by the service principal.
+A minimal chatbot that showcases the [Databricks Apps **authorization**](https://docs.databricks.com/aws/en/dev-tools/databricks-apps/auth)
+model: one app, **two identities**, used side by side.
 
-Inspired by [mcp-governance-ai-gateway](https://github.com/RamVegiraju/mcp-governance-ai-gateway)
-(per-user MCP access via UC) and [langgraph-supervisor-dbx-apps](https://github.com/RamVegiraju/langgraph-supervisor-dbx-apps)
-(Lakebase-backed memory).
+- **👤 User authorization (on-behalf-of):** the agent answers **as the logged-in
+  user**. Its documentation-search tool is a **governed MCP service** called with
+  the user's forwarded OBO token, so **Unity Catalog enforces the user's own
+  `EXECUTE` grant**. The app acts *as the user*.
+- **🤖 App authorization (service principal):** every turn is persisted to
+  **Lakebase** memory using the app's **service principal**. End users have **no
+  Lakebase grant**, so they cannot read the conversation store. The app acts
+  *as itself*.
 
-## The two identities
+> Per the Databricks docs, *"end users cannot directly access resources granted
+> only to the app's service principal"* — that's the boundary this demo makes
+> concrete. Every app end user is a Databricks account user (SSO); user auth
+> forwards their token, the SP handles shared/background state.
 
-| Concern | Identity | Enforcement (real path) |
-|---------|----------|-------------------------|
-| Call an MCP server (DeepWiki, Alpha Vantage) | 👤 **User** (OBO token) | UC `EXECUTE` grant on the MCP **service** |
-| Write every chat interaction to memory | 🤖 **Service principal** | SP-only grant on Lakebase `app_memory` |
-| Read memory / cross-user history | 🤖 **Service principal only** | End users have **no Lakebase grant → denied** |
+## Architecture
 
-The boundary is provable **both ways**:
-- A user granted DeepWiki only is **denied by UC** when calling Alpha Vantage.
-- Every turn is captured in Lakebase **as the SP**, but the user **cannot read it** (sidebar "Prove" button).
+```
+   you (SSO) ──► Databricks App (Streamlit chat)
+                 │
+                 │  LangGraph ReAct agent (Claude Opus 5 via FM API)
+                 │
+                 ├─ 👤 tool call: DatabricksMCPClient(user OBO token)
+                 │        └─► AI Gateway MCP service (UC EXECUTE checked)  ─► Microsoft Learn Docs
+                 │
+                 └─ 🤖 memory: CheckpointSaver(service principal)
+                          └─► Lakebase (app_memory)   ← users have no grant
+```
 
-### Grant matrix (demo)
+## Components (all verified live)
 
-| User | DeepWiki (dev docs) | Alpha Vantage (finance) |
-|------|:---:|:---:|
-| alice | ✅ | 🔒 |
-| bob | 🔒 | ✅ |
-| carol | ✅ | ✅ |
+| Piece | Detail |
+|-------|--------|
+| Agent | `langgraph` `create_react_agent`, one tool, prompt-grounded |
+| Model | `databricks-claude-opus-5` via `ChatDatabricks` (Foundation Model API) |
+| MCP tool | `ram_artifacts.mcp_demo.mslearn` (Microsoft Learn Docs) — governed via UC connection + MCP service |
+| Memory | `databricks-langchain` `CheckpointSaver` → Lakebase `user-auth-agents-db`, schema `app_memory` |
 
-## Run it now (mock, no workspace)
+## Run locally (mock, no workspace)
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-.venv/bin/streamlit run app.py          # USE_MOCK_BACKEND defaults to true
+.venv/bin/streamlit run app.py            # USE_MOCK_BACKEND defaults to true
 ```
 
-Then:
-1. Pick a user in the sidebar. The granted-servers list changes per user.
-2. Chat against a granted server → you get a response, and it appears in the
-   right-hand **Lakebase memory** panel (written by the SP).
-3. Aim at a 🔒 server you're *not* granted → **denied** (UC would block it in prod).
-4. Click **"Prove: can I read memory?"** → denied; memory is SP-only.
+Mock mode shows the UX and the two-identity narrative without calling Databricks.
 
-## Deploy to a real workspace (stage 2)
+## Run against the real workspace
 
-1. Run [`setup.sql`](setup.sql): register the MCP connections + services, grant
-   `EXECUTE` per user, create the Lakebase `app_memory.interactions` table, and
-   grant it to the app SP only.
-2. Create the app; bind a **Lakebase** instance as a `database` resource named
-   `lakebase`; **enable user authorization** with the MCP/`sql` scopes.
-3. Deploy — `app.yaml` already sets `USE_MOCK_BACKEND=false`:
+```bash
+export DATABRICKS_CONFIG_PROFILE=<profile>
+USE_MOCK_BACKEND=false \
+MCP_SERVICE=ram_artifacts.mcp_demo.mslearn \
+LLM_ENDPOINT=databricks-claude-opus-5 \
+LAKEBASE_INSTANCE_NAME=user-auth-agents-db \
+.venv/bin/streamlit run app.py
+```
+
+## Deploy to Databricks Apps
+
+See [`setup.sql`](setup.sql) for the one-time UC setup (MCP connection + service +
+per-user `EXECUTE` grants). Then:
+
+1. Create the app; bind the Lakebase instance as a **`database`** resource named
+   `database` (auto-grants the app SP `CAN_CONNECT_AND_CREATE`).
+2. **Enable user authorization** on the app and add the MCP OAuth scope
+   (workspace admin; Public Preview).
+3. Deploy — `app.yaml` sets `USE_MOCK_BACKEND=false`:
    ```bash
-   databricks apps deploy mcp-memory-demo --source-code-path .
+   databricks apps deploy user-auth-agents --source-code-path .
    ```
-
-## Where the boundary lives in code
-
-- **User auth** → `backend_real.py::call_mcp`: `DatabricksMCPClient(access_token=<user OBO token>)`. UC checks EXECUTE; ungranted servers are rejected.
-- **App auth** → `backend_real.py::_lakebase_conn` + `remember`: `psycopg` with an OAuth token minted for the SP via `WorkspaceClient().database.generate_database_credential`.
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `app.py` | Streamlit chat; per-user MCP calls + SP memory panel |
-| `backend.py` | Interface split along the identity boundary + mock/real toggle |
-| `backend_mock.py` | In-memory simulation of UC grants + Lakebase memory |
-| `backend_real.py` | Real wiring: `databricks-mcp` (user) + `psycopg`/Lakebase (SP) |
-| `servers.py` | MCP server catalog + per-user grant matrix (mock source of truth) |
-| `models.py` | Pydantic models (`Identity`, `MCPServer`, `ToolResult`, `MemoryRecord`) |
-| `setup.sql` | UC connections/services, per-user grants, Lakebase table + SP grant |
+| `app.py` | Streamlit chat UI; mock vs real turn dispatch; SP-boundary proof |
+| `agent.py` | LangGraph agent, MCP tool built from the **user** identity, Claude model |
+| `memory.py` | Lakebase `CheckpointSaver` built from the **service principal** |
 | `app.yaml` | Databricks Apps config (command, env, `valueFrom` Lakebase) |
+| `setup.sql` | UC connection + MCP service registration + per-user EXECUTE grants |
+| `requirements.txt` | Verified working dependency set |

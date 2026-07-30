@@ -1,64 +1,62 @@
--- Setup for the REAL-workspace path (USE_MOCK_BACKEND=false).
--- The two-identity boundary is enforced by UC grants + Lakebase grants,
--- NOT by application code.
+-- One-time Unity Catalog setup for the User-Auth Agent demo.
+-- These use the AI Gateway MCP REST API (no SQL DDL for MCP services in Beta),
+-- so run them as shell commands with the Databricks CLI, not in a SQL editor.
+-- Kept in this file as the canonical, tested record of what to create.
 --
---   USER auth: users get EXECUTE on the MCP service(s) they may use.
---   APP  auth: only the app's service principal can reach Lakebase memory.
---
--- Replace <APP_SP> with the app's service principal (client id / SP name),
--- and the HTTP MCP endpoints with the servers you chose from mcpservers.org.
+-- Boundary: users get EXECUTE on the MCP SERVICE (never USE CONNECTION), so the
+-- agent can call it *as the user*. Lakebase memory is granted to the app SP only
+-- (via the `database` app resource), so end users can't read the store.
 
-------------------------------------------------------------------------------
--- 1. Register external MCP servers as UC connections + governed MCP services
-------------------------------------------------------------------------------
-CREATE SCHEMA IF NOT EXISTS main.mcp_demo;
+/*
+CATALOG=ram_artifacts
+SCHEMA=mcp_demo
+PROFILE=<your-profile>
 
--- DeepWiki (Devin) — remote, no-auth code/docs Q&A
-CREATE CONNECTION IF NOT EXISTS deepwiki_conn
-  TYPE HTTP
-  OPTIONS (host 'https://mcp.deepwiki.com', port '443', base_path '/mcp');
+# 1. Schema
+databricks schemas create "$SCHEMA" "$CATALOG" -p "$PROFILE" \
+  --comment "User-auth MCP governance + Lakebase memory demo"
 
--- Alpha Vantage — finance market data
-CREATE CONNECTION IF NOT EXISTS alphavantage_conn
-  TYPE HTTP
-  OPTIONS (host 'https://mcp.alphavantage.co', port '443', base_path '/mcp');
+# 2. HTTP connection to the external MCP server (Microsoft Learn Docs, no-auth)
+databricks api post "/api/2.1/unity-catalog/connections" -p "$PROFILE" --json '{
+  "name": "mslearn_conn",
+  "connection_type": "HTTP",
+  "options": {
+    "host": "https://learn.microsoft.com",
+    "base_path": "/api/mcp",
+    "is_mcp_connection": "true",
+    "bearer_token": "unused-server-ignores-auth"
+  },
+  "comment": "External MCP - Microsoft Learn Docs"
+}'
 
--- NOTE: register each connection as an MCP *service* (main.mcp_demo.deepwiki,
--- main.mcp_demo.alphavantage) via the Databricks CLI / MCP setup, optionally
--- filtering exposed tools with include_tool_selectors. Grant EXECUTE on the
--- SERVICE (never USE CONNECTION) so users can't reach the raw backend.
+# 3. Register the governed MCP service
+databricks api post \
+  "/api/2.1/unity-catalog/mcp-services?parent=schemas/${CATALOG}.${SCHEMA}&mcp_service_id=mslearn" \
+  -p "$PROFILE" --json '{
+    "comment": "Microsoft Learn governed MCP service",
+    "config": {
+      "connection": { "name": "connections/mslearn_conn" },
+      "include_tool_selectors": ["*"]
+    }
+  }'
 
-------------------------------------------------------------------------------
--- 2. Per-user MCP grants (USER authorization)
-------------------------------------------------------------------------------
---   alice -> dev docs only    bob -> finance only    carol -> both
-GRANT EXECUTE ON `main`.`mcp_demo`.`deepwiki`     TO `alice@example.com`;
-GRANT EXECUTE ON `main`.`mcp_demo`.`alphavantage` TO `bob@example.com`;
-GRANT EXECUTE ON `main`.`mcp_demo`.`deepwiki`     TO `carol@example.com`;
-GRANT EXECUTE ON `main`.`mcp_demo`.`alphavantage` TO `carol@example.com`;
+# 4. Grant EXECUTE on the SERVICE to each user who may use the agent.
+#    (Grant to a group in real deployments; here, individual users.)
+databricks api patch \
+  "/api/2.1/unity-catalog/permissions/mcp_service/${CATALOG}.${SCHEMA}.mslearn" \
+  -p "$PROFILE" --json '{
+    "changes": [ { "principal": "someone@example.com", "add": ["EXECUTE"] } ]
+  }'
 
--- The APP service principal does NOT need EXECUTE on the MCP services — those
--- calls run as the USER. It only needs Lakebase (below).
+# 5. Client call URL used by the app (databricks-mcp DatabricksMCPClient):
+#    https://<workspace-host>/ai-gateway/mcp-services/ram_artifacts.mcp_demo.mslearn
 
-------------------------------------------------------------------------------
--- 3. Lakebase memory table (APP authorization / service principal only)
-------------------------------------------------------------------------------
--- Run this part against the Lakebase PostgreSQL instance (psql), not UC SQL.
---
---   CREATE SCHEMA IF NOT EXISTS app_memory;
---   CREATE TABLE IF NOT EXISTS app_memory.interactions (
---     id          BIGSERIAL PRIMARY KEY,
---     thread_id   TEXT        NOT NULL,
---     actor       TEXT        NOT NULL,   -- which end user drove the turn
---     written_by  TEXT        NOT NULL DEFAULT 'app',
---     server      TEXT        NOT NULL,
---     query       TEXT        NOT NULL,
---     response    TEXT,
---     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
---   );
---   CREATE INDEX ON app_memory.interactions (thread_id, created_at DESC);
---
--- Grant ONLY the app's service principal on this schema; do NOT grant end
--- users. That is what makes memory service-principal-only:
---   GRANT USAGE ON SCHEMA app_memory              TO "<APP_SP>";
---   GRANT SELECT, INSERT ON app_memory.interactions TO "<APP_SP>";
+# 6. Lakebase memory: create a provisioned instance and bind it to the app as a
+#    `database` resource (permission CAN_CONNECT_AND_CREATE). That auto-grants the
+#    app service principal — and ONLY the SP — access. Do NOT grant end users.
+#    databricks-langchain's CheckpointSaver creates the checkpoint tables in the
+#    app_memory schema on first run.
+databricks database create-database-instance -p "$PROFILE" --json '{
+  "name": "user-auth-agents-db", "capacity": "CU_1"
+}'
+*/

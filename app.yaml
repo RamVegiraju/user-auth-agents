@@ -1,18 +1,21 @@
 command: ["streamlit", "run", "app.py"]
 
 env:
-  # Flip to "false" to use the real Databricks backend (backend_real.py).
+  # Real backend (agent + MCP + Lakebase) when deployed.
   - name: USE_MOCK_BACKEND
     value: "false"
 
-  # Lakebase (PostgreSQL) instance used for memory — bind as a `database`
-  # resource so the SP gets access automatically.
-  - name: LAKEBASE_INSTANCE_NAME
-    valueFrom: lakebase
-  - name: LAKEBASE_DATABASE_NAME
-    value: "databricks_postgres"
+  # Governed MCP service: <catalog>.<schema>.<service>
+  - name: MCP_SERVICE
+    value: "ram_artifacts.mcp_demo.mslearn"
 
-  # UC path prefix under which the governed MCP services are registered:
-  # <prefix>.<server_key>  e.g. main.mcp_demo.deepwiki
-  - name: APP_MCP_SERVICE_PREFIX
-    value: "main.mcp_demo"
+  # Databricks-hosted Claude via Foundation Model API / AI Gateway.
+  - name: LLM_ENDPOINT
+    value: "databricks-claude-opus-5"
+
+  # Lakebase (PostgreSQL) instance for agent memory — bound as a `database`
+  # resource so the app service principal is auto-granted access.
+  - name: LAKEBASE_INSTANCE_NAME
+    valueFrom: "database"
+  - name: LAKEBASE_MEMORY_SCHEMA
+    value: "app_memory"
