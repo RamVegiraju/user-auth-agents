@@ -1,13 +1,21 @@
 command: ["streamlit", "run", "app.py"]
 
+# USER AUTHORIZATION SCOPE (set on the app, not here — this is a reminder):
+#   The agent calls the external MCP server as the user via the SDK-native URL
+#   <host>/api/2.0/mcp/external/<connection-name>, which needs the scope:
+#     - mcp.external  (Access External MCP Server)
+#   Set via:
+#     databricks apps update <app> --json '{"user_api_scopes":["mcp.external"]}'
+#   Users must re-login after a scope change to get a freshly-scoped token.
+
 env:
   # Real backend (agent + MCP + Lakebase) when deployed.
   - name: USE_MOCK_BACKEND
     value: "false"
 
-  # Governed MCP service: <catalog>.<schema>.<service>
-  - name: MCP_SERVICE
-    value: "ram_artifacts.mcp_demo.mslearn"
+  # External MCP server = its UC HTTP connection name.
+  - name: MCP_CONNECTION
+    value: "mslearn_conn"
 
   # Databricks-hosted Claude via Foundation Model API / AI Gateway.
   - name: LLM_ENDPOINT

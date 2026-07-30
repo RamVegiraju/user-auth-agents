@@ -25,12 +25,14 @@ from langgraph.prebuilt import create_react_agent
 # Latest Databricks-hosted Claude (verified READY in-workspace).
 MODEL_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-opus-5")
 
-# Governed MCP service: <catalog>.<schema>.<service>
-MCP_SERVICE = os.getenv("MCP_SERVICE", "ram_artifacts.mcp_demo.mslearn")
+# External MCP server = its UC HTTP connection NAME. The databricks-mcp SDK
+# expects the URL form <host>/api/2.0/mcp/external/<connection-name>; it treats
+# other paths (e.g. /ai-gateway/mcp-services/...) as unmanaged and fails auth.
+MCP_CONNECTION = os.getenv("MCP_CONNECTION", "mslearn_conn")
 
 
 def _mcp_url(host: str) -> str:
-    return f"{host.rstrip('/')}/ai-gateway/mcp-services/{MCP_SERVICE}"
+    return f"{host.rstrip('/')}/api/2.0/mcp/external/{MCP_CONNECTION}"
 
 
 # When true (local dev only), allow falling back to profile creds if no user
@@ -83,14 +85,21 @@ def make_mcp_tool(user_token: str | None):
         try:
             user_client = build_user_workspace_client(user_token)  # acts AS THE USER
             url = _mcp_url(user_client.config.host)
+            print(f"[search_docs] calling MCP service at {url}", flush=True)
             mcp = DatabricksMCPClient(server_url=url, workspace_client=user_client)
             tools = mcp.list_tools()  # discover the exposed tool, lazily
             primary = tools[0].name if tools else "microsoft_docs_search"
             result = mcp.call_tool(primary, {"query": query})
+            print(f"[search_docs] OK via '{primary}'", flush=True)
             return "".join(getattr(c, "text", "") for c in result.content) or "(no result)"
         except PermissionError as e:
+            print(f"[search_docs] PermissionError: {e}", flush=True)
             return f"Documentation search unavailable: {e}"
         except Exception as e:
+            import traceback
+
+            print(f"[search_docs] ERROR: {type(e).__name__}: {e}", flush=True)
+            traceback.print_exc()
             return f"Documentation search failed: {type(e).__name__}: {e}"
 
     return search_docs

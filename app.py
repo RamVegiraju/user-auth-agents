@@ -43,6 +43,31 @@ def get_user_token() -> str | None:
     return st.context.headers.get("x-forwarded-access-token")
 
 
+def whoami_user_and_app(user_token: str | None) -> tuple[str, str]:
+    """Return (identity the MCP tool runs as, identity memory runs as).
+
+    Deployed, these differ: the user (from the forwarded token) vs the app's
+    service principal. This *is* the user-auth-vs-app-auth difference, shown by
+    two real API calls — no access-denied needed (and admins would bypass a
+    denial anyway).
+    """
+    import os as _os
+
+    from databricks.sdk import WorkspaceClient
+
+    # 👤 user identity — from the forwarded OBO token
+    if user_token:
+        host = _os.getenv("DATABRICKS_HOST") or WorkspaceClient().config.host
+        uw = WorkspaceClient(host=host, token=user_token, auth_type="pat")
+        user_ident = uw.current_user.me().user_name
+    else:
+        user_ident = "(no forwarded token)"
+
+    # 🤖 app identity — the service principal the app runs as
+    app_ident = WorkspaceClient().current_user.me().user_name
+    return user_ident, app_ident
+
+
 # ---- Real agent + memory (only imported/opened when not mocking) ------------
 @st.cache_resource
 def get_checkpointer():
@@ -63,27 +88,40 @@ def run_agent_turn(user_token: str | None, thread_id: str, prompt: str) -> str:
     agent, _ = build_agent(user_token=user_token, checkpointer=checkpointer)
     cfg = {"configurable": {"thread_id": thread_id}}
     out = agent.invoke({"messages": [HumanMessage(prompt)]}, cfg)
-    return _message_text(out["messages"][-1].content)
+    return _message_text(out["messages"][-1])
 
 
-def _message_text(content) -> str:
-    """Flatten a LangChain message's content to display text.
+def _message_text(message) -> str:
+    """Extract display text from the final agent message.
 
-    Claude Opus 5 (extended thinking) returns a list of typed blocks; we keep
-    only the visible text and drop reasoning/tool-use blocks.
+    Claude Opus 5 (extended thinking) returns content as a list of typed blocks
+    (reasoning + text) when a tool was used, or a plain string otherwise.
+    LangChain's `.text` property already flattens both cases to the visible
+    text, so prefer it; fall back to manual parsing if it's unavailable.
     """
+    text = getattr(message, "text", None)
+    # `.text` may be a property (str) or a method depending on version.
+    if callable(text):
+        try:
+            text = text()
+        except Exception:
+            text = None
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+
+    content = getattr(message, "content", message)
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts = []
         for block in content:
-            if isinstance(block, dict):
-                if block.get("type") == "text" and block.get("text"):
-                    parts.append(block["text"])
+            if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                parts.append(block["text"])
             elif isinstance(block, str):
                 parts.append(block)
-        return "\n".join(parts).strip() or "(no answer)"
-    return str(content)
+        if parts:
+            return "\n".join(parts).strip()
+    return "(no answer)"
 
 
 def run_mock_turn(prompt: str) -> str:
@@ -110,14 +148,28 @@ with st.sidebar:
                        "the app and add the MCP scope.")
 
     st.divider()
-    st.subheader("🤖 Service principal")
-    st.caption("Persists all chat to Lakebase memory. You (the user) cannot read it.")
-    if st.button("Prove: can *I* read the memory store?"):
-        st.error(
-            "Denied ✅ — the Lakebase memory store is granted only to the app's "
-            "service principal. As an app user you have no route to it; the app's "
-            "runtime holds the SP credential, never yours."
-        )
+    st.subheader("🤖 Two identities, one app")
+    st.caption("The MCP tool runs as *you*; memory runs as the *app*. Verify live:")
+    if st.button("Who runs each action?"):
+        try:
+            user_ident, app_ident = whoami_user_and_app(get_user_token())
+            st.markdown(
+                f"- 👤 **MCP docs tool** runs as: `{user_ident}`\n"
+                f"- 🤖 **Lakebase memory** runs as: `{app_ident}`"
+            )
+            if user_ident != app_ident and not user_ident.startswith("("):
+                st.success("Two distinct identities ✅ — user authorization for the "
+                           "tool, app (service principal) authorization for memory.")
+            else:
+                st.info("Deployed with user auth, these differ: your SSO identity "
+                        "vs the app service principal.")
+        except Exception as e:
+            st.warning(f"Could not resolve identities: {e}")
+    st.caption(
+        "Memory is written **only** as the service principal — the app never "
+        "connects to Lakebase with your token (see `memory.py`). End users hold "
+        "no `CAN_CONNECT` grant on the instance, so they have no route to it."
+    )
 
 user = get_user()
 if "thread_id" not in st.session_state:
