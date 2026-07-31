@@ -1,0 +1,6 @@
+command: ["uv", "run", "user-auth-mcp-server"]
+
+# The tools (whoami, my_briefing) only resolve the caller's identity via
+# current_user.me() using the forwarded OBO token — no warehouse or table needed.
+# Enable USER AUTHORIZATION on this app (scope: sql) so the caller's token is
+# forwarded, and grant CAN_USE to the end users and the agent app's SP.

@@ -1,62 +1,49 @@
--- One-time Unity Catalog setup for the User-Auth Agent demo.
--- These use the AI Gateway MCP REST API (no SQL DDL for MCP services in Beta),
--- so run them as shell commands with the Databricks CLI, not in a SQL editor.
--- Kept in this file as the canonical, tested record of what to create.
+-- One-time setup for the User-Auth Agent two-app demo.
+-- These are Databricks CLI / REST calls (not SQL DDL), kept here as the canonical
+-- record of what to create. Run them as shell commands with the Databricks CLI.
 --
--- Boundary: users get EXECUTE on the MCP SERVICE (never USE CONNECTION), so the
--- agent can call it *as the user*. Lakebase memory is granted to the app SP only
--- (via the `database` app resource), so end users can't read the store.
+-- Boundary this demo enforces:
+--   👤 The MCP tools run AS THE USER — the agent app forwards the user's OBO token
+--      to the custom MCP server app (agent-user-auth-mcp), which has user
+--      authorization enabled. Access to that app is gated by CAN_USE.
+--   🤖 Lakebase memory is granted to the agent app's SERVICE PRINCIPAL only (via
+--      the `database` app resource). End users have no Lakebase grant, so they
+--      cannot read the conversation store.
 
 /*
-CATALOG=ram_artifacts
-SCHEMA=mcp_demo
 PROFILE=<your-profile>
+YOU=<you>@<domain>
 
-# 1. Schema
-databricks schemas create "$SCHEMA" "$CATALOG" -p "$PROFILE" \
-  --comment "User-auth MCP governance + Lakebase memory demo"
+# ── 1. Custom MCP server app (agent-user-auth-mcp) ────────────────────────────
+databricks apps create agent-user-auth-mcp -p "$PROFILE"
+databricks sync ./mcp-server \
+  /Workspace/Users/${YOU}/databricks_apps/agent-user-auth-mcp -p "$PROFILE"
+databricks apps deploy agent-user-auth-mcp \
+  --source-code-path /Workspace/Users/${YOU}/databricks_apps/agent-user-auth-mcp -p "$PROFILE"
 
-# 2. HTTP connection to the external MCP server (Microsoft Learn Docs, no-auth)
-databricks api post "/api/2.1/unity-catalog/connections" -p "$PROFILE" --json '{
-  "name": "mslearn_conn",
-  "connection_type": "HTTP",
-  "options": {
-    "host": "https://learn.microsoft.com",
-    "base_path": "/api/mcp",
-    "is_mcp_connection": "true",
-    "bearer_token": "unused-server-ignores-auth"
-  },
-  "comment": "External MCP - Microsoft Learn Docs"
-}'
+# Enable USER AUTHORIZATION on the MCP app (scope: sql) so the caller's token is
+# forwarded and its tools act as the user.
+databricks apps update agent-user-auth-mcp -p "$PROFILE" \
+  --json '{"user_api_scopes":["sql"]}'
 
-# 3. Register the governed MCP service
-databricks api post \
-  "/api/2.1/unity-catalog/mcp-services?parent=schemas/${CATALOG}.${SCHEMA}&mcp_service_id=mslearn" \
-  -p "$PROFILE" --json '{
-    "comment": "Microsoft Learn governed MCP service",
-    "config": {
-      "connection": { "name": "connections/mslearn_conn" },
-      "include_tool_selectors": ["*"]
-    }
-  }'
+# Grant CAN_USE on the MCP app to each end user AND to the agent app's SP so the
+# agent (acting as the user) may invoke it. (Grant to a group in real deployments.)
+#   Set via the app Permissions UI, or the permissions API for the app resource.
 
-# 4. Grant EXECUTE on the SERVICE to each user who may use the agent.
-#    (Grant to a group in real deployments; here, individual users.)
-databricks api patch \
-  "/api/2.1/unity-catalog/permissions/mcp_service/${CATALOG}.${SCHEMA}.mslearn" \
-  -p "$PROFILE" --json '{
-    "changes": [ { "principal": "someone@example.com", "add": ["EXECUTE"] } ]
-  }'
-
-# 5. Client call URL used by the app (databricks-mcp DatabricksMCPClient):
-#    https://<workspace-host>/ai-gateway/mcp-services/ram_artifacts.mcp_demo.mslearn
-
-# 6. Lakebase memory: create a provisioned instance and bind it to the app as a
-#    `database` resource (permission CAN_CONNECT_AND_CREATE). That auto-grants the
-#    app service principal — and ONLY the SP — access. Do NOT grant end users.
-#    databricks-langchain's CheckpointSaver creates the checkpoint tables in the
-#    app_memory schema on first run.
+# ── 2. Lakebase memory instance (app SP only) ─────────────────────────────────
 databricks database create-database-instance -p "$PROFILE" --json '{
   "name": "user-auth-agents-db", "capacity": "CU_1"
 }'
+# Bind it to the agent app as a `database` resource named `database` (permission
+# CAN_CONNECT_AND_CREATE). That auto-grants ONLY the agent SP access — do NOT grant
+# end users. databricks-langchain's CheckpointSaver creates the checkpoint tables
+# in the app_memory schema on first run.
+
+# ── 3. Agent app (agent-user-auth) ────────────────────────────────────────────
+databricks apps create agent-user-auth -p "$PROFILE"
+databricks sync . /Workspace/Users/${YOU}/databricks_apps/agent-user-auth -p "$PROFILE"
+databricks apps deploy agent-user-auth \
+  --source-code-path /Workspace/Users/${YOU}/databricks_apps/agent-user-auth -p "$PROFILE"
+# Enable user authorization on the agent app so the OBO token is forwarded to the
+# MCP app. app.yaml sets MCP_APP_URL to the MCP app's /mcp endpoint.
 */

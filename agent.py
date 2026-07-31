@@ -2,9 +2,9 @@
 
 The two-identity boundary lives here:
 
-  👤 USER auth  — the MCP tool is called through a DatabricksMCPClient built from
-     the *user's* identity (their forwarded OBO token when deployed). Unity
-     Catalog enforces the user's EXECUTE grant on the MCP service.
+  👤 USER auth  — the MCP tools are called on our custom MCP server App by
+     forwarding the *user's* OBO token as an HTTP Bearer. That app has user
+     authorization enabled, so its tools run as the user (OBO).
 
   🤖 APP auth   — conversation memory is persisted with databricks-langchain's
      CheckpointSaver, which connects to Lakebase using the app's SERVICE
@@ -18,21 +18,20 @@ import os
 
 from databricks.sdk import WorkspaceClient
 from databricks_langchain import ChatDatabricks
-from databricks_mcp import DatabricksMCPClient
 from langchain_core.tools import tool
 from langgraph.prebuilt import create_react_agent
 
 # Latest Databricks-hosted Claude (verified READY in-workspace).
 MODEL_ENDPOINT = os.getenv("LLM_ENDPOINT", "databricks-claude-opus-5")
 
-# External MCP server = its UC HTTP connection NAME. The databricks-mcp SDK
-# expects the URL form <host>/api/2.0/mcp/external/<connection-name>; it treats
-# other paths (e.g. /ai-gateway/mcp-services/...) as unmanaged and fails auth.
-MCP_CONNECTION = os.getenv("MCP_CONNECTION", "mslearn_conn")
-
-
-def _mcp_url(host: str) -> str:
-    return f"{host.rstrip('/')}/api/2.0/mcp/external/{MCP_CONNECTION}"
+# Our custom MCP server is hosted as its OWN Databricks App. We call it at that
+# app's /mcp endpoint. Access is gated by CAN_USE on that app, and because the
+# MCP app has user authorization enabled, our forwarded user token flows through
+# so its tools act AS THE USER (UC row filter returns only the user's rows).
+MCP_APP_URL = os.getenv(
+    "MCP_APP_URL",
+    "https://agent-user-auth-mcp-984752964297111.11.azure.databricksapps.com/mcp",
+)
 
 
 # When true (local dev only), allow falling back to profile creds if no user
@@ -41,86 +40,112 @@ def _mcp_url(host: str) -> str:
 ALLOW_LOCAL_IDENTITY_FALLBACK = os.getenv("ALLOW_LOCAL_IDENTITY_FALLBACK", "false").lower() == "true"
 
 
-def build_user_workspace_client(user_token: str | None) -> WorkspaceClient:
-    """WorkspaceClient acting AS THE USER (their forwarded OBO token).
+def _resolve_user_token(user_token: str | None) -> str:
+    """The bearer token to present to the MCP app — the caller's OBO token.
 
-    Deployed: `user_token` is the x-forwarded-access-token. UC then enforces the
-    user's own EXECUTE grant when the MCP tool is called.
-
-    There is deliberately NO service-principal fallback: the MCP service is
-    granted to users only, so the tool call must be authorized by the user's
-    identity. If no token is present we fail closed (unless the explicit local
-    dev fallback is enabled).
+    Fails closed if absent (no SP fallback), unless the local-dev flag lets us
+    mint the developer's own token for testing.
     """
-    host = os.getenv("DATABRICKS_HOST") or WorkspaceClient().config.host
     if user_token:
-        return WorkspaceClient(host=host, token=user_token, auth_type="pat")
+        return user_token
     if ALLOW_LOCAL_IDENTITY_FALLBACK:
-        return WorkspaceClient()  # local dev only — your own identity, not the SP
+        # Local dev only: use the developer's own OAuth token (their identity).
+        return WorkspaceClient().config.oauth_token().access_token
     raise PermissionError(
-        "user authorization is required to search documentation: no forwarded "
-        "user token is present. Enable user authorization on the app and add the "
-        "'mcp.external' scope. (The app service principal is intentionally NOT "
-        "granted on the MCP service.)"
+        "user authorization is required: no forwarded user token is present. "
+        "Enable user authorization on the app and add the 'mcp' scope."
     )
+
+
+def _call_mcp(user_token: str | None, tool_name: str, args: dict) -> str:
+    """Call a tool on our App-hosted MCP server AS THE USER, and return text.
+
+    We call the MCP endpoint directly with the user's OAuth bearer token. (We
+    bypass DatabricksMCPClient here because it rejects a token presented as a
+    PAT for *.databricksapps.com URLs; the forwarded OBO token is an OAuth token
+    and works as a Bearer header.)
+    """
+    import asyncio
+
+    from mcp.client.session import ClientSession
+    from mcp.client.streamable_http import streamablehttp_client
+
+    token = _resolve_user_token(user_token)
+    print(f"[mcp] calling {tool_name} at {MCP_APP_URL}", flush=True)
+
+    async def _run():
+        headers = {"Authorization": f"Bearer {token}"}
+        async with streamablehttp_client(url=MCP_APP_URL, headers=headers) as (r, w, _):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                res = await session.call_tool(tool_name, args)
+                return "".join(getattr(c, "text", "") for c in res.content) or "(no result)"
+
+    out = asyncio.run(_run())
+    print(f"[mcp] {tool_name} OK", flush=True)
+    return out
 
 
 def make_mcp_tool(user_token: str | None):
-    """A LangChain tool that lazily calls the governed MCP service AS THE USER.
+    """LangChain tools that lazily call our App-hosted MCP server AS THE USER.
 
-    Nothing connects to Databricks until the model actually decides to search
-    docs. Building the agent — and answering questions that don't need docs —
-    requires no MCP connection and no MCP scope. Auth/permission problems are
-    returned as tool output so the turn degrades gracefully instead of crashing.
+    Nothing connects until the model actually decides to use a tool, so building
+    the agent — and answering questions that don't need it — needs no MCP call.
+    Auth/permission problems are returned as tool output, not raised, so the turn
+    degrades gracefully.
     """
 
     @tool
-    def search_docs(query: str) -> str:
-        """Search official Microsoft/Azure documentation for grounded facts.
+    def my_briefing() -> str:
+        """Get a short personalized briefing / task list for the current user.
 
-        Use ONLY when the question needs authoritative product/technical
-        documentation (e.g. how a Databricks/Azure feature works). Do NOT use it
-        for general knowledge, opinions, math, or casual conversation.
+        Use when the user asks for "my briefing", "my tasks", or "what's on my
+        plate". The result is scoped to the logged-in user via the MCP server's
+        on-behalf-of authorization.
         """
         try:
-            user_client = build_user_workspace_client(user_token)  # acts AS THE USER
-            url = _mcp_url(user_client.config.host)
-            print(f"[search_docs] calling MCP service at {url}", flush=True)
-            mcp = DatabricksMCPClient(server_url=url, workspace_client=user_client)
-            tools = mcp.list_tools()  # discover the exposed tool, lazily
-            primary = tools[0].name if tools else "microsoft_docs_search"
-            result = mcp.call_tool(primary, {"query": query})
-            print(f"[search_docs] OK via '{primary}'", flush=True)
-            return "".join(getattr(c, "text", "") for c in result.content) or "(no result)"
+            return _call_mcp(user_token, "my_briefing", {})
         except PermissionError as e:
-            print(f"[search_docs] PermissionError: {e}", flush=True)
-            return f"Documentation search unavailable: {e}"
+            return f"Briefing unavailable: {e}"
         except Exception as e:
             import traceback
 
-            print(f"[search_docs] ERROR: {type(e).__name__}: {e}", flush=True)
+            print(f"[mcp] my_briefing ERROR: {type(e).__name__}: {e}", flush=True)
             traceback.print_exc()
-            return f"Documentation search failed: {type(e).__name__}: {e}"
+            return f"Briefing failed: {type(e).__name__}: {e}"
 
-    return search_docs
+    @tool
+    def whoami() -> str:
+        """Report which identity the tools act as (the logged-in user, via the
+        MCP server's on-behalf-of authorization). Use when the user asks who they
+        are, or 'who am I acting as'.
+        """
+        try:
+            return _call_mcp(user_token, "whoami", {})
+        except PermissionError as e:
+            return f"Identity check unavailable: {e}"
+        except Exception as e:
+            return f"Identity check failed: {type(e).__name__}: {e}"
+
+    return [my_briefing, whoami]
 
 
 def build_agent(user_token: str | None, checkpointer=None):
-    """Create the ReAct agent. No MCP connection is made here — the tool binds
-    the user token lazily and only connects when invoked. `checkpointer`
+    """Create the ReAct agent. No MCP connection is made here — the tools bind
+    the user token lazily and only connect when invoked. `checkpointer`
     (Lakebase, SP-owned) is optional.
     """
-    mcp_tool = make_mcp_tool(user_token)
+    mcp_tools = make_mcp_tool(user_token)
     llm = ChatDatabricks(endpoint=MODEL_ENDPOINT)
     agent = create_react_agent(
         llm,
-        tools=[mcp_tool],
+        tools=mcp_tools,
         checkpointer=checkpointer,
         prompt=(
             "You are a helpful assistant. Answer from your own knowledge by "
-            "default. Only call the search_docs tool when the question needs "
-            "authoritative Microsoft/Azure/Databricks product documentation to "
-            "answer accurately. Be concise."
+            "default. Use my_briefing when the user asks about their tasks or "
+            "briefing, and whoami when they ask which identity they are acting "
+            "as. Be concise."
         ),
     )
-    return agent, "search_docs"
+    return agent, "mcp"
